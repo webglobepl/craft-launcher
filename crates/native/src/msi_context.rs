@@ -62,7 +62,7 @@ pub(crate) fn install_scope(updated: Option<MsiScope>, fresh: bool) -> Option<Ms
 
 /// Bit 3 of the package's Word Count summary property (`msidbSumInfoSourceTypeLUAPackage`): a
 /// per-user-only package, which installs without elevated privileges.
-const NO_ELEVATION_NEEDED: u32 = 8;
+const NO_ELEVATION_NEEDED: i32 = 8;
 
 /// What a downloaded package says about itself.
 #[derive(Debug, PartialEq, Eq)]
@@ -73,21 +73,14 @@ pub(crate) struct PackageFacts {
     pub product_code: String,
 }
 
-/// Reads the lookup's three lines: the package's Word Count, its own `ALLUSERS` property and its
-/// `ProductCode`. Only a package that authors `ALLUSERS` for everyone (`1`, or any value but `2`)
-/// is per-machine-only. A dual-scope package (WiX `perUserOrMachine`, as every ArtCraft release)
-/// authors `ALLUSERS=2`; a package without `ALLUSERS` installs per-user by default; and bit 3 marks
-/// a package that never needs elevation.
-pub(crate) fn package_facts(output: &str) -> Option<PackageFacts> {
-    let mut lines = output.lines().map(str::trim);
-    let word_count = lines.next()?.parse::<u32>().ok()?;
-    let all_users = lines.next()?;
-    let product_code = lines.next()?;
-    if !valid_product_code(product_code) || lines.any(|line| !line.is_empty()) {
-        return None;
-    }
+/// What a package's Word Count, its own `ALLUSERS` property (empty when it has none) and its
+/// `ProductCode` say. Only a package that authors `ALLUSERS` for everyone (`1`, or any value but
+/// `2`) is per-machine-only. A dual-scope package (WiX `perUserOrMachine`, as every ArtCraft
+/// release) authors `ALLUSERS=2`; a package without `ALLUSERS` installs per-user by default; and
+/// bit 3 marks a package that never needs elevation.
+pub(crate) fn package_facts(word_count: i32, all_users: &str, product_code: &str) -> Option<PackageFacts> {
     let per_user = word_count & NO_ELEVATION_NEEDED != 0 || all_users.is_empty() || all_users == "2";
-    Some(PackageFacts { per_user, product_code: product_code.to_string() })
+    valid_product_code(product_code).then(|| PackageFacts { per_user, product_code: product_code.to_string() })
 }
 
 /// The context of a fresh install, once the downloaded package says what it supports. A
@@ -189,30 +182,29 @@ fn current_user_sid() -> Result<String, String> {
     }
 }
 
-/// Reads what a downloaded package says about itself (see [`package_facts`]). The path reaches the
-/// script through the environment, so it is never parsed as PowerShell.
+/// Reads what a downloaded package says about itself (see [`package_facts`]), from the file itself:
+/// a script for this is what antivirus flagged (`docs/incident-2026-10-windows-antivirus.md`).
 #[cfg(windows)]
 pub(crate) fn read_package(package: &std::path::Path) -> Result<PackageFacts, String> {
-    let mut command = crate::process::command(powershell()?);
-    command.env("ARTCRAFT_MSI_PACKAGE", package);
-    command.args(["-NoProfile", "-NonInteractive", "-Command", include_str!("msi_package.ps1")]);
-    let output = crate::process::run_command(command, "Windows Installer package check", std::time::Duration::from_secs(10))?;
-    package_facts(&output).ok_or_else(|| format!("unexpected package lookup output {:?}", output.trim()))
+    let failed = |e: std::io::Error| format!("couldn't read the package {} ({e})", package.display());
+    let mut msi = msi::Package::open(std::fs::File::open(package).map_err(failed)?).map_err(failed)?;
+    let word_count = msi.summary_info().word_count().ok_or("the package has no Word Count")?;
+    let (mut all_users, mut product_code) = (String::new(), String::new());
+    for row in msi.select_rows(msi::Select::table("Property").columns(&["Property", "Value"])).map_err(failed)? {
+        let value = || row["Value"].as_str().unwrap_or_default().to_string();
+        match row["Property"].as_str() {
+            Some("ALLUSERS") => all_users = value(),
+            Some("ProductCode") => product_code = value(),
+            _ => {}
+        }
+    }
+    package_facts(word_count, &all_users, &product_code).ok_or_else(|| format!("the package's ProductCode {product_code:?} isn't one"))
 }
 
 /// Reads whether a downloaded package can install for one account.
 #[cfg(windows)]
 pub(crate) fn package_installs_per_user(package: &std::path::Path) -> Result<bool, String> {
     read_package(package).map(|facts| facts.per_user)
-}
-
-#[cfg(windows)]
-fn powershell() -> Result<std::path::PathBuf, String> {
-    let root = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .filter(|root| root.is_absolute())
-        .ok_or("SystemRoot is not set to an absolute path")?;
-    Ok(root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
 }
 
 #[cfg(test)]
@@ -387,28 +379,50 @@ mod tests {
         assert_eq!(result, Err(UNKNOWN_CONTEXT.to_string()));
     }
 
-    /// Outputs as the lookup prints them for real packages: the ArtCraft releases (Word Count 2,
-    /// `ALLUSERS=2`), a per-machine-only package (`ALLUSERS=1`) and a per-user-only one (bit 3).
+    /// The ArtCraft releases (Word Count 2, `ALLUSERS=2`), a per-machine-only package
+    /// (`ALLUSERS=1`) and a per-user-only one (bit 3).
     #[test]
     fn the_package_says_whether_it_installs_per_user() {
-        let per_user = |output: String| package_facts(&output).map(|facts| facts.per_user);
-        assert_eq!(per_user(format!("2\r\n2\r\n{CODE}\r\n")), Some(true));
-        assert_eq!(per_user(format!("2\r\n1\r\n{CODE}\r\n")), Some(false));
+        let per_user = |word_count, all_users| package_facts(word_count, all_users, CODE).map(|facts| facts.per_user);
+        assert_eq!(per_user(2, "2"), Some(true));
+        assert_eq!(per_user(2, "1"), Some(false));
         // No ALLUSERS: the package's own default is a per-user install.
-        assert_eq!(per_user(format!("2\r\n\r\n{CODE}\r\n")), Some(true));
-        assert_eq!(per_user(format!("2\r\nYes\r\n{CODE}\r\n")), Some(false));
-        assert_eq!(per_user(format!("10\r\n\r\n{CODE}\r\n")), Some(true));
-        for output in ["", "x\n2", "-8\n", "2", "2\n2", "2\n2\nnoise", "8 9\n", "2\n2\n{CODE}\nnoise"] {
-            assert_eq!(package_facts(&output.replace("{CODE}", CODE)), None, "{output:?}");
+        assert_eq!(per_user(2, ""), Some(true));
+        assert_eq!(per_user(2, "Yes"), Some(false));
+        assert_eq!(per_user(10, ""), Some(true));
+        for code in ["", "noise", "{CODE}"] {
+            assert_eq!(package_facts(2, "2", code), None, "{code:?}");
         }
     }
 
-    /// The product code comes back as the package has it, so a release can be told from the
-    /// installed product.
+    /// Writes a package with these properties and reads it back as a downloaded one.
+    #[cfg(windows)]
+    fn read_written(word_count: Option<i32>, properties: &[(&str, &str)]) -> Result<PackageFacts, String> {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut package = msi::Package::create(msi::PackageType::Installer, file.reopen().unwrap()).unwrap();
+        if let Some(word_count) = word_count {
+            package.summary_info_mut().set_word_count(word_count);
+        }
+        let columns = vec![msi::Column::build("Property").primary_key().id_string(72), msi::Column::build("Value").text_string(0)];
+        package.create_table("Property", columns).unwrap();
+        let rows = properties.iter().map(|(name, value)| vec![msi::Value::from(*name), msi::Value::from(*value)]).collect();
+        package.insert_rows(msi::Insert::into("Property").rows(rows)).unwrap();
+        package.flush().unwrap();
+        read_package(file.path())
+    }
+
+    /// The scope and product code come from the package's own tables, so a release can be told from
+    /// the installed product; a package that leaves out a fact gives an error, never a guess.
+    #[cfg(windows)]
     #[test]
-    fn the_package_gives_its_product_code() {
-        let facts = package_facts(&format!("2\r\n2\r\n{CODE}\r\n")).unwrap();
-        assert_eq!(facts, PackageFacts { per_user: true, product_code: CODE.to_string() });
+    fn a_packages_own_tables_are_read() {
+        let facts = |per_user| Ok(PackageFacts { per_user, product_code: CODE.to_string() });
+        let code = ("ProductCode", CODE);
+        assert_eq!(read_written(Some(2), &[("ALLUSERS", "2"), code, ("Manufacturer", "ArtCraft")]), facts(true));
+        assert_eq!(read_written(Some(2), &[("ALLUSERS", "1"), code]), facts(false));
+        assert_eq!(read_written(Some(2), &[code]), facts(true));
+        assert!(read_written(Some(2), &[("ALLUSERS", "2")]).is_err());
+        assert!(read_written(None, &[("ALLUSERS", "2"), code]).is_err());
     }
 
     /// A file that is not a package gives an error, never a scope guessed from empty output.
