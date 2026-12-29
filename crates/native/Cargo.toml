@@ -67,3 +67,5 @@ mslnk = "0.1.8"
 winsafe = { version = "0.0.29", features = ["kernel", "version", "advapi", "shell"] }
 # Authenticode checks through WinTrust: the update helper installs only files from the launcher's publisher.
 verifysign = "1"
+# Pure-Rust reader of a downloaded package's own tables (its scope and ProductCode), no PowerShell.
+msi = "0.11"
