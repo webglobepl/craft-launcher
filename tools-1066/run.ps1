@@ -24,7 +24,8 @@ $cred = [pscredential]::new("$env:COMPUTERNAME\std1066", $secure)
 if ($Scenario -in 'success', 'removal-restart', 'removal-failure', 'install-restart') {
     Set-ItemProperty $pol AlwaysInstallElevated 1 -Type DWord
 }
-if ($Scenario -eq 'policy-block') { Set-ItemProperty $pol DisableUserInstalls 1 -Type DWord; Set-ItemProperty $pol DisableMSI 2 -Type DWord }
+$disable = if ($Scenario -eq 'policy-block') { 1 } else { 0 }
+Set-ItemProperty $pol DisableMSI $disable -Type DWord
 if ($Scenario -eq 'refusal') { Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' ConsentPromptBehaviorUser 0 -Type DWord }
 if ($Scenario -eq 'install-restart') {
     $wi = New-Object -ComObject WindowsInstaller.Installer
