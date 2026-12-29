@@ -232,7 +232,10 @@ pub(crate) fn migrate_msi_to_user(
     if process::is_running(Path::new(&plan.installed.location)) {
         return Err(format!("{} is running. Quit it, then try again.", app.name));
     }
-    let (new_file, new_sha) = download(release, asset, job)?;
+    let (new_file, new_sha) = {
+        let _turn = download_turn(app, asset, job)?;
+        download(release, asset, job)?
+    };
     windows::migrate_msi(
         app,
         windows::Package { file: &new_file, sha256: &new_sha, version: &release.version_label() },

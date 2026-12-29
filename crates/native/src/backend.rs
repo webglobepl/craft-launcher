@@ -2681,7 +2681,7 @@ fn run_install_with_choice(
                 approved_path: None,
                 downgrade: None,
                 batch: None,
-                place: None,
+                place,
                 put_back: None,
             };
             install::migrate_msi_to_user(app, &release, &asset, &previous, &previous_asset, approved_plan, &mut job)?;
