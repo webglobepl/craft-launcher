@@ -203,3 +203,41 @@ fn a_pre_release_registered_by_its_numbers_is_the_chosen_release() {
     assert!(!registered_as(&version("0.24.0-rc.2"), &version("0.24.0-rc.1")));
     assert!(!registered_as(&version("0.24.1"), &version("0.24.0-rc.1")));
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "changes the machine's installed apps; run by the migration workflow"]
+fn real_windows_migration() {
+    use crate::install::{MsiScope, windows};
+    let var = |name: &str| std::env::var(name).unwrap();
+    let app = artcraft_launcher_core::CraftApp::by_id("gridcraft").unwrap();
+    let show = |when: &str| {
+        for entry in crate::detect::windows::msi_installs(app) {
+            println!("{when}: {:?} {:?} confirmed={} {:?}", entry.scope, entry.version.map(|v| v.to_string()), entry.confirmed, entry.exe);
+        }
+    };
+    show("BEFORE");
+    let installs = crate::detect::windows::msi_installs(app);
+    let old = installs.iter().find(|entry| entry.scope == MsiScope::PerMachine).expect("a shared copy");
+    let expected = artcraft_launcher_core::Installed {
+        version: old.version.clone(),
+        source: artcraft_launcher_core::InstallSource::Msi,
+        location: old.exe.as_ref().unwrap().to_string_lossy().into_owned(),
+        package: Some(old.product_code.clone()),
+        externally_managed: false,
+        origin: None,
+        installation: None,
+    };
+    let destination = super::super::msi_user_folder().unwrap().join(app.name);
+    let result = windows::migrate_msi(
+        app,
+        windows::Package { file: std::path::Path::new(&var("M_NEW")), sha256: &var("M_SHA"), version: &var("M_VERSION") },
+        &var("M_PREVIOUS"),
+        &expected,
+        &destination,
+        &Default::default(),
+        &mut |_| {},
+    );
+    show("AFTER");
+    println!("RESULT: {result:?}");
+}

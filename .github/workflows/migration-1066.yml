@@ -1,0 +1,56 @@
+name: Windows migration check
+on:
+  push:
+    branches: [test/1066-windows-migration]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: |
+          $json = cargo test -p artcraft-launcher-native --lib --locked --no-run --message-format=json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = $json | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.executable } | Select-Object -Last 1
+          Copy-Item $exe.executable t.exe
+      - uses: actions/upload-artifact@v4
+        with: { name: t, path: t.exe }
+  migrate:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [success, refusal, policy-block, removal-failure, removal-restart, install-restart]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: t, path: 'C:\m1066' }
+      - shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          foreach ($v in '0.19.1', '0.20.0') {
+            gh release download "v$v" -R storytold/gridcraft -p "gridcraft-$v-windows-x64.msi" -p SHA256SUMS.txt -D "C:\m1066\$v"
+            $f = "C:\m1066\$v\gridcraft-$v-windows-x64.msi"
+            $line = Select-String -Path "C:\m1066\$v\SHA256SUMS.txt" -SimpleMatch "gridcraft-$v-windows-x64.msi" | Select-Object -First 1
+            if ($line.Line -notmatch (Get-FileHash $f).Hash) { throw "checksum $v" }
+          }
+          Copy-Item C:\m1066\0.19.1\*.msi C:\m1066\old.msi
+          Copy-Item C:\m1066\0.20.0\*.msi C:\m1066\new.msi
+          New-Item C:\m1066\out -ItemType Directory | Out-Null
+          icacls C:\m1066 /grant '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+          ./tools-1066/run.ps1 -Scenario ${{ matrix.scenario }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.scenario }}
+          path: |
+            C:\m1066\*.log
+            C:\m1066\out
